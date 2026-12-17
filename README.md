@@ -21,6 +21,12 @@ through WebGPU without changing the shared runtime, policy or tool surface. It
 is opt-in rather than an unmeasured default; successful loading does not by
 itself select a showcase model.
 
+The travel showcase also has an OpenUI "Ask the planner" panel. Code reads the
+trip and computes every figure, the model only picks which trip views to show,
+and any change still goes through the visible approval dialog. It works offline
+in a labelled replay mode. See
+[the showcase README](apps/travel-showcase/README.md#ask-the-planner-openui).
+
 The earlier [Latchwork runtime foundation](https://github.com/gnanam1990/latchwork/pull/7) remains source evidence; WebMCP Loom's implementation is independently structured and revalidated here.
 
 ## Team ownership

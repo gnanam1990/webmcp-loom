@@ -31,6 +31,7 @@ function render(webmcp: WebMcpStatus): void {
       <App
         session={application.session}
         webmcp={webmcp}
+        askTools={application.tools}
         {...(requestedLocalModel === null ? {} : { onRetryBackend: startBrowserLocalModel })}
       />
     </StrictMode>,

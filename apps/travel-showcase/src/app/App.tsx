@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { money } from '../format.js';
 import { ACTIVITIES, FLIGHTS, STAYS } from '../inventory.js';
+import { OpenUiPanel } from './openui-panel.js';
+import type { RuntimeTool } from '@webmcp-loom/runtime';
 import type { Session, SessionSnapshot, TraceLine } from './session.js';
 import type { ItineraryItem, TripState } from '../types.js';
 
@@ -27,10 +29,12 @@ export type WebMcpStatus = 'registered' | 'unsupported' | 'failed';
 /** How long a change stays marked before the cue fades on its own. */
 const HIGHLIGHT_MILLISECONDS = 2_600;
 
-export function App({ session, webmcp = 'unsupported', onRetryBackend }: {
+export function App({ session, webmcp = 'unsupported', onRetryBackend, askTools }: {
   session: Session;
   webmcp?: WebMcpStatus;
   onRetryBackend?: () => void;
+  /** Read tools for the OpenUI "Ask the planner" panel; the panel is hidden without them. */
+  askTools?: readonly RuntimeTool[];
 }): React.JSX.Element {
   const snapshot = useSyncExternalStore(session.subscribe, session.getSnapshot);
   const [goal, setGoal] = useState(HERO_GOAL);
@@ -134,6 +138,8 @@ export function App({ session, webmcp = 'unsupported', onRetryBackend }: {
           <Trace lines={snapshot.trace} />
         </div>
       </div>
+
+      {askTools !== undefined && <OpenUiPanel session={session} tools={askTools} />}
 
       {snapshot.pendingApproval !== null && (
         <Approval

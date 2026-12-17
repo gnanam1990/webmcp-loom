@@ -1,7 +1,39 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
+import { createAskMiddleware } from './server/ask-proxy.js';
+import type { AskProxyOptions } from './server/ask-proxy.js';
+import type { Plugin } from 'vite';
+
+// OpenUI packages send anonymous telemetry from Node unless told not to.
+process.env.OPENUI_TELEMETRY_DISABLED ??= '1';
+
+/**
+ * Mounts the OpenUI key proxy (`POST /api/ask`) on the dev and preview
+ * servers. The key stays in this Node process; the browser never sees it.
+ * Without `THESYS_API_KEY` and `MODEL_NAME` the route answers 503 and the
+ * panel shows its code-built replay layout. A static host has no route at all,
+ * which the panel also treats as replay.
+ */
+function askProxy(mode: string): Plugin {
+  const env = loadEnv(mode, fileURLToPath(new URL('.', import.meta.url)), '');
+  const options: AskProxyOptions = {
+    ...(env.THESYS_API_KEY ? { apiKey: env.THESYS_API_KEY } : {}),
+    ...(env.MODEL_NAME ? { model: env.MODEL_NAME } : {}),
+    ...(env.MODEL_BASE_URL ? { baseUrl: env.MODEL_BASE_URL } : {}),
+  };
+  const middleware = createAskMiddleware(options);
+  return {
+    name: 'webmcp-loom-ask-proxy',
+    configureServer(server) {
+      server.middlewares.use(middleware);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(middleware);
+    },
+  };
+}
 
 interface WorkspaceSourceConfig {
   readonly compilerOptions?: {
@@ -34,9 +66,9 @@ if (Object.keys(workspaceSourceAliases).length === 0) {
  * `base` is relative so the built page can be opened from any path, including
  * a plain static file server during the pre-pull-request visual check.
  */
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   base: './',
-  plugins: [react()],
+  plugins: [react(), askProxy(mode)],
   resolve: {
     alias: workspaceSourceAliases,
   },
@@ -45,4 +77,4 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2022',
   },
-});
+}));

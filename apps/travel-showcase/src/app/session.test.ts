@@ -632,3 +632,81 @@ describe('backend indicator state', () => {
     expect(session.getSnapshot().backend.backend.kind).toBe('scripted');
   });
 });
+
+describe('proposed changes from the OpenUI panel', () => {
+  const change = {
+    plannedRevision: 1,
+    kind: 'flight',
+    refId: 'fl-blr-nrt-day',
+    date: '2026-11-05',
+    summary: 'Sakura Airways BLR–NRT is staged; nothing is booked.',
+  } as const;
+
+  it('pauses for the existing approval before staging anything', async () => {
+    const session = createSession();
+    let pendingTool: string | null = null;
+    let itemsWhilePending = -1;
+    session.subscribe(() => {
+      const snapshot = session.getSnapshot();
+      if (snapshot.status !== 'awaiting_approval' || pendingTool !== null) return;
+      pendingTool = snapshot.pendingApproval?.tool.name ?? null;
+      itemsWhilePending = snapshot.trip.items.length;
+      session.approve();
+    });
+
+    await session.proposeChange(change);
+
+    expect(pendingTool).toBe('add_itinerary_item');
+    expect(itemsWhilePending).toBe(0);
+    expect(session.getSnapshot()).toMatchObject({
+      status: 'completed',
+      note: change.summary,
+      trip: { revision: 2, items: [{ kind: 'flight', flightId: 'fl-blr-nrt-day' }] },
+    });
+  });
+
+  it('writes nothing when the person declines', async () => {
+    const session = createSession();
+    session.subscribe(() => {
+      if (session.getSnapshot().status === 'awaiting_approval') session.deny();
+    });
+
+    await session.proposeChange(change);
+
+    expect(session.getSnapshot()).toMatchObject({ status: 'denied', trip: { revision: 1, items: [] } });
+  });
+
+  it('refuses a proposal built against an older revision without asking', async () => {
+    const store = createTripStore();
+    const session = createSession(store);
+    store.editAsHuman((items) => items);
+    let asked = false;
+    session.subscribe(() => {
+      if (session.getSnapshot().status === 'awaiting_approval') asked = true;
+    });
+
+    await session.proposeChange(change);
+
+    expect(asked).toBe(false);
+    expect(session.getSnapshot()).toMatchObject({ status: 'stale', trip: { items: [] } });
+    expect(session.getSnapshot().note).toMatch(/changed after this suggestion/);
+  });
+
+  it('stages a stay with its nights through the same check', async () => {
+    const session = createSession();
+    session.subscribe(() => {
+      if (session.getSnapshot().status === 'awaiting_approval') session.approve();
+    });
+
+    await session.proposeChange({
+      plannedRevision: 1,
+      kind: 'stay',
+      refId: 'st-kyo-budget',
+      date: '2026-11-05',
+      nights: 3,
+      summary: 'Gion Guesthouse is staged.',
+    });
+
+    expect(session.getSnapshot().trip.items).toMatchObject([{ kind: 'stay', stayId: 'st-kyo-budget', nights: 3 }]);
+  });
+});
