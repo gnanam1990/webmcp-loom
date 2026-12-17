@@ -118,6 +118,12 @@ export interface Session {
   getSnapshot(): SessionSnapshot;
   subscribe(listener: () => void): () => void;
   run(goal: string): Promise<void>;
+  /**
+   * Sends one code-built change through the same runtime approval pause and
+   * revision check an agent write uses. The OpenUI panel calls this; it never
+   * writes to the store itself.
+   */
+  proposeChange(change: ProposedChange): Promise<void>;
   approve(): void;
   deny(): void;
   cancel(): void;
@@ -142,6 +148,15 @@ export interface Session {
 
 /** Model construction stays outside the session so provider loading cannot bypass runtime policy. */
 export type SessionModelFactory = (trip: TripState) => RuntimeModel;
+
+/**
+ * A staging proposal computed by code from read-tool facts. It carries the
+ * revision those facts were read at, so a board that moved since then is
+ * refused instead of silently re-planned.
+ */
+export type ProposedChange =
+  | { plannedRevision: number; kind: 'activity' | 'flight'; refId: string; date: string; summary: string }
+  | { plannedRevision: number; kind: 'stay'; refId: string; date: string; nights: number; summary: string };
 
 export const MAX_AGENT_STEPS = 6;
 const selectTravelTools = createTravelToolSelector();
@@ -393,6 +408,78 @@ export function createSession(
     emit();
   };
 
+  /** One runtime invocation, shared by agent runs and panel proposals. */
+  const execute = async (goal: string, model: RuntimeModel, useSelector: boolean): Promise<void> => {
+    trace = [];
+    note = null;
+    status = 'running';
+    controller = new AbortController();
+    currentStep = 1;
+    emit();
+
+    try {
+      const result = await runAgentRuntime({
+        goal,
+        model,
+        toolProvider: { getTools: () => tools },
+        getStateRevision: () => store.getState().revision,
+        signal: controller.signal,
+        maxSteps: MAX_AGENT_STEPS,
+        ...(useSelector ? { toolSelector: selectTravelTools } : {}),
+        onEvent,
+        approve: (request) => new Promise<boolean>((resolve) => {
+          pending = {
+            request,
+            settle: (approved) => {
+              pending = null;
+              resolve(approved);
+            },
+          };
+          status = 'awaiting_approval';
+          emit();
+        }).then((approved) => {
+          if (approved) {
+            status = 'running';
+            emit();
+          }
+          return approved;
+        }),
+      });
+
+      switch (result.status) {
+        case 'completed':
+          finish('completed', result.message);
+          break;
+        case 'denied':
+          finish(
+            'denied',
+            'The declined change was not written. Anything already approved remains on the board.',
+          );
+          break;
+        case 'stale_state':
+          finish(
+            'stale',
+            `You changed the plan while the agent was working, so it stopped instead of overwriting you. It planned against revision ${result.expectedRevision}; the plan is now at ${result.currentRevision}. Run it again to work from the current plan.`,
+          );
+          break;
+        case 'cancelled':
+          finish('cancelled', 'Run stopped. Anything already approved is still on the board.');
+          break;
+        case 'step_limit':
+          finish('step_limit', 'The agent reached its step limit before finishing.');
+          break;
+        case 'write_failed':
+          finish('failed', `A change could not be completed: ${result.error}`);
+          break;
+        case 'approval_required':
+          finish('failed', 'The run paused for approval without an approval handler.');
+          break;
+      }
+    } catch (error) {
+      finish('failed', error instanceof Error ? error.message : 'The run failed.');
+    }
+  };
+
   return {
     getSnapshot: (): SessionSnapshot => {
       cached ??= {
@@ -433,76 +520,37 @@ export function createSession(
         emit();
         return;
       }
-      trace = [];
-      note = null;
-      status = 'running';
-      controller = new AbortController();
-      currentStep = 1;
-      emit();
+      await execute(goal, createModel(store.getState()), backend.backend.kind !== 'scripted');
+    },
 
-      const model = createModel(store.getState());
-
-      try {
-        const result = await runAgentRuntime({
-          goal,
-          model,
-          toolProvider: { getTools: () => tools },
-          getStateRevision: () => store.getState().revision,
-          signal: controller.signal,
-          maxSteps: MAX_AGENT_STEPS,
-          ...(backend.backend.kind === 'scripted' ? {} : { toolSelector: selectTravelTools }),
-          onEvent,
-          approve: (request) => new Promise<boolean>((resolve) => {
-            pending = {
-              request,
-              settle: (approved) => {
-                pending = null;
-                resolve(approved);
-              },
-            };
-            status = 'awaiting_approval';
-            emit();
-          }).then((approved) => {
-            if (approved) {
-              status = 'running';
-              emit();
-            }
-            return approved;
-          }),
-        });
-
-        switch (result.status) {
-          case 'completed':
-            finish('completed', result.message);
-            break;
-          case 'denied':
-            finish(
-              'denied',
-              'The declined change was not written. Anything already approved remains on the board.',
-            );
-            break;
-          case 'stale_state':
-            finish(
-              'stale',
-              `You changed the plan while the agent was working, so it stopped instead of overwriting you. It planned against revision ${result.expectedRevision}; the plan is now at ${result.currentRevision}. Run it again to work from the current plan.`,
-            );
-            break;
-          case 'cancelled':
-            finish('cancelled', 'Run stopped. Anything already approved is still on the board.');
-            break;
-          case 'step_limit':
-            finish('step_limit', 'The agent reached its step limit before finishing.');
-            break;
-          case 'write_failed':
-            finish('failed', `A change could not be completed: ${result.error}`);
-            break;
-          case 'approval_required':
-            finish('failed', 'The run paused for approval without an approval handler.');
-            break;
-        }
-      } catch (error) {
-        finish('failed', error instanceof Error ? error.message : 'The run failed.');
+    proposeChange: async (change: ProposedChange): Promise<void> => {
+      if (status === 'running' || status === 'awaiting_approval') return;
+      const current = store.getState().revision;
+      if (current !== change.plannedRevision) {
+        trace = [];
+        status = 'stale';
+        note = `The plan changed after this suggestion was prepared (revision ${change.plannedRevision}, now ${current}), so nothing was staged. Ask again to get a suggestion for the current plan.`;
+        emit();
+        return;
       }
+      // The proposal travels as a one-step script so it takes the runtime's
+      // full path: schema validation, the visible approval pause and the
+      // revision check. The declared revision is the one the facts were read
+      // at, never the live one, so a board edit after asking still fails.
+      const model = createScriptedModel([
+        {
+          tool: 'add_itinerary_item',
+          input: {
+            expectedRevision: change.plannedRevision,
+            kind: change.kind,
+            refId: change.refId,
+            date: change.date,
+            ...(change.kind === 'stay' ? { nights: change.nights } : {}),
+          },
+        },
+        { tool: null, message: change.summary },
+      ]);
+      await execute(`Stage the proposed ${change.kind} ${change.refId}.`, model, false);
     },
 
     approve: () => pending?.settle(true),

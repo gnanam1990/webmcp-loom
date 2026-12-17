@@ -9,6 +9,10 @@ import { defineConfig } from 'vitest/config';
  * lying around.
  */
 export default defineConfig({
+  test: {
+    // OpenUI packages send anonymous telemetry from Node unless told not to.
+    env: { OPENUI_TELEMETRY_DISABLED: '1' },
+  },
   resolve: {
     alias: {
       '@webmcp-loom/model-adapters/retrieval': fileURLToPath(
